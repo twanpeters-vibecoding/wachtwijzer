@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 
 interface Ride {
   id: number;
@@ -17,6 +17,101 @@ interface Land {
   rides: Ride[];
 }
 
+// Gedeeltelijke woorden (kleine letters) waarbij bij opening "OPEN" wordt getoond
+// Alles in deze lijst wordt automatisch NIET meegenomen in de gemiddelde wachttijd
+const OPEN_WITHOUT_QUEUE_KEYWORDS = [
+  'anton pieck plein',
+  'anton pieckplein',
+  'archipel',
+  'droomvlucht vr',
+  'single rider',
+  'single-rider',
+  'diorama',
+  'efteling museum',
+  'kindervreugd',
+  'kleuterhof',
+  'rupsbaan',
+  'gladde piste',
+  'nest!',
+  'sprookjesbos',
+  'volk van laaf',
+];
+
+// Officiële all-time gemiddelde wachttijden (in minuten) volgens Queue-Times.com/parks/160/stats
+const TYPICAL_WAIT_TIMES: Record<string, number> = {
+  'danse macabre': 30,
+  'de vliegende hollander': 28,
+  'joris en de draak': 28,
+  'ravenring': 20,
+  'baron 1898': 26,
+  'symbolica': 26,
+  'stoomtrein ruigrijk': 24,
+  'droomvlucht': 22,
+  'stoomtrein marerijk': 22,
+  'python': 19,
+  'pirana': 18,
+  'piraña': 18,
+  'de oude tufferbaan': 17,
+  'oude tufferbaan': 17,
+  'hooghmoed': 16,
+  'gondoletta': 15,
+  'monorail': 15,
+  'carnaval festival': 14,
+  'max & moritz': 14,
+  'vogel rok': 14,
+  'fata morgana': 12,
+  'halve maen': 12,
+  'fabula': 11,
+  'kinderspoor': 11,
+  'stoomcarrousel': 10,
+  'villa volta': 10,
+  'sirocco': 8,
+  'de zes zwanen': 8,
+  'pagode': 6,
+  'vermolenmolen': 5,
+};
+
+function cleanText(text: string): string {
+  return text.toLowerCase().replace(/[-–—_]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function normalizeRideName(rawName: string): string {
+  const cleaned = cleanText(rawName);
+
+  if (cleaned.includes('fairytale forest')) return 'Sprookjesbos';
+  if (cleaned.includes('six swans')) return 'De zes zwanen';
+  if (cleaned.includes('volkvanlaaf') || cleaned.includes('volk van laaf')) return 'Volk van Laaf';
+  if (cleaned.includes('ravenring')) return 'Ravenring';
+  if (cleaned.includes('rupsbaancirquepapillon') || cleaned.includes('rupsbaan cirque papillon')) {
+    return 'Rupsbaan Cirque Papillon';
+  }
+  if (cleaned.includes('schaatsbaandegladdepiste') || cleaned.includes('schaatsbaan de gladde piste')) {
+    return 'Schaatsbaan De Gladde Piste';
+  }
+
+  return rawName.trim();
+}
+
+function isExcludedRide(rawName: string): boolean {
+  const cleaned = cleanText(rawName);
+  return cleaned.includes('badhuys');
+}
+
+function isOpenWithoutQueue(ride: Ride): boolean {
+  const cleaned = cleanText(ride.name);
+  return OPEN_WITHOUT_QUEUE_KEYWORDS.some((keyword) => cleaned.includes(cleanText(keyword)));
+}
+
+function getTypicalWaitTime(rideName: string): number | null {
+  const cleaned = cleanText(rideName);
+  for (const [key, minutes] of Object.entries(TYPICAL_WAIT_TIMES)) {
+    if (cleaned.includes(cleanText(key))) {
+      return minutes;
+    }
+  }
+  return null;
+}
+
 export default function Home() {
   const [selectedPark, setSelectedPark] = useState<string | null>(null);
   const [lands, setLands] = useState<Land[]>([]);
@@ -29,40 +124,122 @@ export default function Home() {
   const [onlyOpen, setOnlyOpen] = useState<boolean>(false);
   const [sortBy, setSortBy] = useState<'land' | 'shortest' | 'longest'>('land');
 
-  const fetchEftelingData = async () => {
-    setLoading(true);
+  const fetchEftelingData = useCallback(async (isBackgroundRefresh = false) => {
+    if (!isBackgroundRefresh) {
+      setLoading(true);
+    }
     setError(null);
     try {
-      const res = await fetch('/api/efteling');
+      const res = await fetch(`/api/efteling?t=${Date.now()}`, {
+        cache: 'no-store',
+      });
       if (!res.ok) throw new Error('Fout bij laden');
       const data = await res.json();
-      setLands(data.lands || []);
-      setLastUpdated(new Date().toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit' }));
+
+      // 1. Bestaande rijken opschonen
+      const baseLands: Land[] = (data.lands || []).map((land: Land) => {
+        const cleanedRides = (land.rides || [])
+          .filter((ride) => !isExcludedRide(ride.name))
+          .map((ride) => ({
+            ...ride,
+            name: normalizeRideName(ride.name),
+          }));
+        return { ...land, rides: cleanedRides };
+      });
+
+      // 2. Losse attracties zonder rijk (data.rides, zoals Ravenring) ophalen
+      const uncategorizedRides: Ride[] = (data.rides || [])
+        .filter((ride: Ride) => !isExcludedRide(ride.name))
+        .map((ride: Ride) => ({
+          ...ride,
+          name: normalizeRideName(ride.name),
+        }));
+
+      const extraRidesForOther: Ride[] = [];
+
+      for (const ride of uncategorizedRides) {
+        if (cleanText(ride.name).includes('ravenring')) {
+          const marerijk = baseLands.find((l) => cleanText(l.name).includes('marerijk'));
+          if (marerijk && !marerijk.rides.some((r) => r.id === ride.id)) {
+            marerijk.rides.push(ride);
+          } else if (!marerijk) {
+            extraRidesForOther.push(ride);
+          }
+        } else {
+          extraRidesForOther.push(ride);
+        }
+      }
+
+      if (extraRidesForOther.length > 0) {
+        baseLands.push({
+          id: 9999,
+          name: 'Overige attracties',
+          rides: extraRidesForOther,
+        });
+      }
+
+      setLands(baseLands.filter((land) => land.rides.length > 0));
+      setLastUpdated(
+        new Date().toLocaleTimeString('nl-NL', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        })
+      );
     } catch (err) {
-      setError('Kon de live Efteling wachttijden nu niet ophalen.');
+      if (!isBackgroundRefresh) {
+        setError('Kon de live Efteling wachttijden nu niet ophalen.');
+      }
     } finally {
-      setLoading(false);
+      if (!isBackgroundRefresh) {
+        setLoading(false);
+      }
     }
-  };
+  }, []);
 
+  // Direct laden bij openen + elke 20 seconden automatisch verversen op de achtergrond
   useEffect(() => {
-    if (selectedPark === 'efteling') {
-      fetchEftelingData();
-    }
-  }, [selectedPark]);
+    if (selectedPark !== 'efteling') return;
 
-  // Live Park Statistieken berekenen
+    fetchEftelingData(false);
+
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchEftelingData(true);
+      }
+    }, 20000);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        fetchEftelingData(true);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [selectedPark, fetchEftelingData]);
+
+  // Live Park Statistieken berekenen (alles met OPEN telt niet mee in gemiddelde wachttijd)
   const stats = useMemo(() => {
     const allRides = lands.flatMap((land) => land.rides);
     const openRides = allRides.filter((ride) => ride.is_open);
+    const queuedOpenRides = openRides.filter((ride) => !isOpenWithoutQueue(ride));
 
-    const totalWait = openRides.reduce((sum, ride) => sum + (ride.wait_time || 0), 0);
-    const avgWait = openRides.length > 0 ? Math.round(totalWait / openRides.length) : 0;
+    const totalWait = queuedOpenRides.reduce((sum, ride) => sum + (ride.wait_time || 0), 0);
+    const avgWait = queuedOpenRides.length > 0 ? Math.round(totalWait / queuedOpenRides.length) : 0;
 
-    let busiestRide: Ride | null = null;
-    for (const ride of openRides) {
-      if (!busiestRide || ride.wait_time > busiestRide.wait_time) {
-        busiestRide = ride;
+    // Zoek de attractie die het verst onder zijn officiële Queue-Times gemiddelde zit
+    let quieterDeal: { ride: Ride; typicalWait: number; diff: number } | null = null;
+    for (const ride of queuedOpenRides) {
+      const typicalWait = getTypicalWaitTime(ride.name);
+      if (typicalWait !== null) {
+        const diff = typicalWait - ride.wait_time;
+        if (diff >= 4 && (!quieterDeal || diff > quieterDeal.diff)) {
+          quieterDeal = { ride, typicalWait, diff };
+        }
       }
     }
 
@@ -70,7 +247,7 @@ export default function Home() {
       totalCount: allRides.length,
       openCount: openRides.length,
       avgWait,
-      busiestRide,
+      quieterDeal,
     };
   }, [lands]);
 
@@ -98,8 +275,10 @@ export default function Home() {
 
     return ridesWithLand.sort((a, b) => {
       if (a.is_open !== b.is_open) return a.is_open ? -1 : 1;
-      if (sortBy === 'shortest') return a.wait_time - b.wait_time;
-      if (sortBy === 'longest') return b.wait_time - a.wait_time;
+      const waitA = isOpenWithoutQueue(a) ? 0 : a.wait_time;
+      const waitB = isOpenWithoutQueue(b) ? 0 : b.wait_time;
+      if (sortBy === 'shortest') return waitA - waitB;
+      if (sortBy === 'longest') return waitB - waitA;
       return 0;
     });
   }, [filteredLands, sortBy]);
@@ -131,6 +310,17 @@ export default function Home() {
         <div className="w-20 h-14 rounded-lg bg-[#F7EDED] border border-[#DFC5C5] flex flex-col items-center justify-center shrink-0">
           <span className="w-2 h-2 rounded-xs bg-[#A85D5D] mb-1"></span>
           <span className="text-[10px] font-bold uppercase tracking-wider text-[#854646]">Gesloten</span>
+        </div>
+      );
+    }
+
+    if (isOpenWithoutQueue(ride)) {
+      return (
+        <div className="w-20 h-14 rounded-lg bg-emerald-950 text-amber-50 border border-emerald-800 shadow-xs flex flex-col items-center justify-center shrink-0">
+          <span className="w-2 h-2 rounded-full bg-amber-400 mb-1"></span>
+          <span className="text-xs font-extrabold uppercase tracking-wider text-amber-400">
+            OPEN
+          </span>
         </div>
       );
     }
@@ -248,15 +438,18 @@ export default function Home() {
                   Efteling
                 </h2>
                 {lastUpdated && (
-                  <p className="text-xs text-stone-500 mt-0.5">Bijgewerkt om {lastUpdated}</p>
+                  <p className="text-xs text-stone-500 mt-0.5 flex items-center gap-1.5">
+                    <span className="w-2 h-2 rounded-full bg-emerald-600 inline-block"></span>
+                    <span>Live • Bijgewerkt om {lastUpdated}</span>
+                  </p>
                 )}
               </div>
               <button
-                onClick={fetchEftelingData}
+                onClick={() => fetchEftelingData(false)}
                 disabled={loading}
                 className="bg-emerald-950 hover:bg-emerald-900 disabled:opacity-50 text-amber-400 font-semibold px-4 py-2 rounded-lg text-sm transition cursor-pointer"
               >
-                {loading ? 'Laden...' : '↻ Verversen'}
+                {loading ? 'Laden...' : '↻ Nu verversen'}
               </button>
             </div>
 
@@ -283,22 +476,29 @@ export default function Home() {
                     </div>
                   </div>
 
-                  {/* Tegel 2: Drukste attractie */}
+                  {/* Tegel 2: Rustiger dan normaal */}
                   <div className="bg-white rounded-xl p-5 border border-stone-200/90 shadow-xs flex flex-col justify-between">
                     <span className="text-xs font-bold uppercase tracking-wider text-stone-400">
-                      Drukste attractie nu
+                      Rustiger dan normaal
                     </span>
-                    {stats.busiestRide && stats.busiestRide.wait_time > 0 ? (
-                      <div className="mt-2 flex items-center justify-between gap-3">
-                        <span className="font-bold text-stone-900 truncate">
-                          {stats.busiestRide.name}
-                        </span>
-                        <span className="px-2.5 py-1 rounded-md bg-amber-500/15 border border-amber-500/40 text-amber-900 text-xs font-extrabold shrink-0">
-                          {stats.busiestRide.wait_time} min
-                        </span>
+                    {stats.quieterDeal ? (
+                      <div className="mt-2">
+                        <div className="flex items-center justify-between gap-3">
+                          <span className="font-bold text-stone-900 truncate">
+                            {stats.quieterDeal.ride.name}
+                          </span>
+                          <span className="px-2.5 py-1 rounded-md bg-emerald-950 text-amber-400 border border-emerald-800 text-xs font-extrabold shrink-0">
+                            {stats.quieterDeal.ride.wait_time} min
+                          </span>
+                        </div>
+                        <p className="text-xs text-emerald-800 font-medium mt-1">
+                          Normaal ~{stats.quieterDeal.typicalWait} min (-{stats.quieterDeal.diff} min)
+                        </p>
                       </div>
                     ) : (
-                      <p className="mt-2 text-sm font-medium text-stone-500">Geen wachttijden actief</p>
+                      <p className="mt-2 text-sm font-medium text-stone-500">
+                        Geen opvallende dalers nu
+                      </p>
                     )}
                   </div>
 

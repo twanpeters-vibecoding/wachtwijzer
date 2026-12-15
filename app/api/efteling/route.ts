@@ -3,18 +3,26 @@ import { NextResponse } from 'next/server';
 export async function GET() {
   try {
     const response = await fetch('https://queue-times.com/parks/160/queue_times.json', {
-      next: { revalidate: 60 }, // Ververst de data elke 60 seconden
+      cache: 'no-store',
+      headers: {
+        'User-Agent': 'WachtWijzer-App',
+      },
     });
 
     if (!response.ok) {
-      throw new Error('Kon de wachttijden niet ophalen');
+      throw new Error(`Queue-Times API gaf foutcode ${response.status}`);
     }
 
     const data = await response.json();
-    return NextResponse.json(data);
+
+    return NextResponse.json(data, {
+      headers: {
+        'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+      },
+    });
   } catch (error) {
     return NextResponse.json(
-      { error: 'Er ging iets mis bij het ophalen van de live data.' },
+      { error: 'Kon live Efteling wachttijden niet ophalen' },
       { status: 500 }
     );
   }

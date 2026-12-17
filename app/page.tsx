@@ -9,6 +9,7 @@ interface Ride {
   wait_time: number;
   last_updated: string;
   status?: string;
+  forceOpenWithoutQueue?: boolean;
 }
 
 interface Land {
@@ -34,7 +35,13 @@ const OPEN_WITHOUT_QUEUE_KEYWORDS = [
   'gladde piste',
   'nest!',
   'sprookjesbos',
+  'vermolenmolen',
   'volk van laaf',
+];
+
+// Attracties die volledig uit de lijst worden weggefilterd
+const EXCLUDED_KEYWORDS = [
+  'badhuys',
 ];
 
 // Officiële all-time gemiddelde wachttijden (in minuten) volgens Queue-Times.com/parks/160/stats
@@ -51,8 +58,8 @@ const TYPICAL_WAIT_TIMES: Record<string, number> = {
   'python': 19,
   'pirana': 18,
   'piraña': 18,
-  'de oude tufferbaan': 17,
-  'oude tufferbaan': 17,
+  'de oude tufferbaan': 13,
+  'oude tufferbaan': 13,
   'hooghmoed': 16,
   'gondoletta': 15,
   'monorail': 15,
@@ -68,7 +75,6 @@ const TYPICAL_WAIT_TIMES: Record<string, number> = {
   'sirocco': 8,
   'de zes zwanen': 8,
   'pagode': 6,
-  'vermolenmolen': 5,
 };
 
 function cleanText(text: string): string {
@@ -92,14 +98,41 @@ function normalizeRideName(rawName: string): string {
   return rawName.trim();
 }
 
-function isExcludedRide(rawName: string): boolean {
+function isExcludedName(rawName: string): boolean {
   const cleaned = cleanText(rawName);
-  return cleaned.includes('badhuys');
+  return EXCLUDED_KEYWORDS.some((keyword) => cleaned.includes(cleanText(keyword)));
+}
+
+function isAntonPieckLand(landName: string): boolean {
+  const cleaned = cleanText(landName);
+  return cleaned.includes('anton pieck plein') || cleaned.includes('anton pieckplein');
 }
 
 function isOpenWithoutQueue(ride: Ride): boolean {
+  if (ride.forceOpenWithoutQueue) return true;
   const cleaned = cleanText(ride.name);
   return OPEN_WITHOUT_QUEUE_KEYWORDS.some((keyword) => cleaned.includes(cleanText(keyword)));
+}
+
+function isInMaintenanceToday(ride: Ride, maintenanceToday: string[]): boolean {
+  // Zodra een attractie open is met een wachttijd (> 0 min) of OPEN-status, krijgt dat altijd voorrang
+  if (ride.is_open && (ride.wait_time || 0) > 0) return false;
+  if (ride.is_open && isOpenWithoutQueue(ride)) return false;
+
+  const rawStatus = (ride.status || '').toLowerCase();
+  if (
+    rawStatus.includes('refurbishment') ||
+    rawStatus.includes('maintenance') ||
+    rawStatus.includes('onderhoud')
+  ) {
+    return true;
+  }
+
+  const rideCleaned = cleanText(ride.name);
+  return maintenanceToday.some((mName) => {
+    const mCleaned = cleanText(mName);
+    return rideCleaned.includes(mCleaned) || mCleaned.includes(rideCleaned);
+  });
 }
 
 function getTypicalWaitTime(rideName: string): number | null {
@@ -112,17 +145,36 @@ function getTypicalWaitTime(rideName: string): number | null {
   return null;
 }
 
+// 0 = attractie met wachttijd in minuten
+// 1 = OPEN (zonder wachttijd)
+// 2 = niet open / storing / onderhoud / gesloten
+function getSortTier(ride: Ride, maintenanceToday: string[]): number {
+  const rawStatus = (ride.status || '').toLowerCase();
+  const isClosedOrDown =
+    !ride.is_open ||
+    rawStatus.includes('closed') ||
+    rawStatus.includes('down') ||
+    rawStatus.includes('storing') ||
+    isInMaintenanceToday(ride, maintenanceToday);
+
+  if (isClosedOrDown) return 2;
+  if (isOpenWithoutQueue(ride)) return 1;
+  return 0;
+}
+
 export default function Home() {
   const [selectedPark, setSelectedPark] = useState<string | null>(null);
   const [lands, setLands] = useState<Land[]>([]);
+  const [maintenanceToday, setMaintenanceToday] = useState<string[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<string>('');
 
-  // Filter- en sorteerstaten
+  // Filter- en sorteerstaten (standaard langste wachttijd eerst, alle rijken)
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [selectedLandId, setSelectedLandId] = useState<number | 'all'>('all');
   const [onlyOpen, setOnlyOpen] = useState<boolean>(false);
-  const [sortBy, setSortBy] = useState<'land' | 'shortest' | 'longest'>('land');
+  const [sortBy, setSortBy] = useState<'longest' | 'shortest' | 'land'>('longest');
 
   const fetchEftelingData = useCallback(async (isBackgroundRefresh = false) => {
     if (!isBackgroundRefresh) {
@@ -136,20 +188,50 @@ export default function Home() {
       if (!res.ok) throw new Error('Fout bij laden');
       const data = await res.json();
 
-      // 1. Bestaande rijken opschonen
-      const baseLands: Land[] = (data.lands || []).map((land: Land) => {
+      setMaintenanceToday(Array.isArray(data.maintenanceToday) ? data.maintenanceToday : []);
+
+      // 1. Bestaande rijken opschonen; Anton Pieck Plein-attracties bewaren en markeren als altijd OPEN
+      const rawLands: Land[] = data.lands || [];
+      const baseLands: Land[] = [];
+      const antonPieckRides: Ride[] = [];
+
+      for (const land of rawLands) {
         const cleanedRides = (land.rides || [])
-          .filter((ride) => !isExcludedRide(ride.name))
+          .filter((ride) => !isExcludedName(ride.name))
           .map((ride) => ({
             ...ride,
             name: normalizeRideName(ride.name),
+            ...(isAntonPieckLand(land.name) ? { forceOpenWithoutQueue: true } : {}),
           }));
-        return { ...land, rides: cleanedRides };
-      });
+
+        if (isAntonPieckLand(land.name)) {
+          antonPieckRides.push(...cleanedRides);
+        } else {
+          baseLands.push({ ...land, rides: cleanedRides });
+        }
+      }
+
+      // Attracties uit Anton Pieck Plein toevoegen aan Marerijk (zonder eigen categorie-chip)
+      if (antonPieckRides.length > 0) {
+        const marerijk = baseLands.find((l) => cleanText(l.name).includes('marerijk'));
+        if (marerijk) {
+          for (const ride of antonPieckRides) {
+            if (!marerijk.rides.some((r) => r.id === ride.id)) {
+              marerijk.rides.push(ride);
+            }
+          }
+        } else {
+          baseLands.push({
+            id: 9998,
+            name: 'Overige attracties',
+            rides: antonPieckRides,
+          });
+        }
+      }
 
       // 2. Losse attracties zonder rijk (data.rides, zoals Ravenring) ophalen
       const uncategorizedRides: Ride[] = (data.rides || [])
-        .filter((ride: Ride) => !isExcludedRide(ride.name))
+        .filter((ride: Ride) => !isExcludedName(ride.name))
         .map((ride: Ride) => ({
           ...ride,
           name: normalizeRideName(ride.name),
@@ -171,11 +253,16 @@ export default function Home() {
       }
 
       if (extraRidesForOther.length > 0) {
-        baseLands.push({
-          id: 9999,
-          name: 'Overige attracties',
-          rides: extraRidesForOther,
-        });
+        const existingOther = baseLands.find((l) => l.name === 'Overige attracties');
+        if (existingOther) {
+          existingOther.rides.push(...extraRidesForOther);
+        } else {
+          baseLands.push({
+            id: 9999,
+            name: 'Overige attracties',
+            rides: extraRidesForOther,
+          });
+        }
       }
 
       setLands(baseLands.filter((land) => land.rides.length > 0));
@@ -222,7 +309,8 @@ export default function Home() {
     };
   }, [selectedPark, fetchEftelingData]);
 
-  // Live Park Statistieken berekenen (alles met OPEN telt niet mee in gemiddelde wachttijd)
+  // Live Park Statistieken berekenen
+  // Alle geopende attracties met wachtrij (vanaf 0 min) tellen mee; alles met OPEN is uitgesloten
   const stats = useMemo(() => {
     const allRides = lands.flatMap((land) => land.rides);
     const openRides = allRides.filter((ride) => ride.is_open);
@@ -251,11 +339,38 @@ export default function Home() {
     };
   }, [lands]);
 
-  // Gefilterde en gesorteerde attracties
+  // Aantallen per rijk op basis van actieve zoekopdracht en "Alleen open"-filter
+  const landChips = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+
+    const chips = lands.map((land) => {
+      const count = land.rides.filter((ride) => {
+        const matchesSearch = ride.name.toLowerCase().includes(query);
+        const matchesOpen = onlyOpen ? ride.is_open : true;
+        return matchesSearch && matchesOpen;
+      }).length;
+
+      return {
+        id: land.id,
+        name: land.name,
+        count,
+      };
+    });
+
+    const totalMatching = chips.reduce((sum, chip) => sum + chip.count, 0);
+
+    return {
+      totalMatching,
+      items: chips,
+    };
+  }, [lands, searchQuery, onlyOpen]);
+
+  // Gefilterde attracties (zoekterm + "Alleen open" + gekozen rijk)
   const filteredLands = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
 
     return lands
+      .filter((land) => selectedLandId === 'all' || land.id === selectedLandId)
       .map((land) => {
         const matchingRides = land.rides.filter((ride) => {
           const matchesSearch = ride.name.toLowerCase().includes(query);
@@ -265,23 +380,32 @@ export default function Home() {
         return { ...land, rides: matchingRides };
       })
       .filter((land) => land.rides.length > 0);
-  }, [lands, searchQuery, onlyOpen]);
+  }, [lands, searchQuery, onlyOpen, selectedLandId]);
 
-  // Platte lijst voor wanneer er gesorteerd wordt op wachttijd (kortste/langste)
+  // Gesorteerde platte lijst:
+  // 1) Wachttijden in minuten (hoog -> laag of laag -> hoog)
+  // 2) OPEN (zonder wachttijd)
+  // 3) Gesloten / storing / onderhoud helemaal onderaan
   const sortedFlatRides = useMemo(() => {
     const ridesWithLand = filteredLands.flatMap((land) =>
       land.rides.map((ride) => ({ ...ride, landName: land.name }))
     );
 
     return ridesWithLand.sort((a, b) => {
-      if (a.is_open !== b.is_open) return a.is_open ? -1 : 1;
-      const waitA = isOpenWithoutQueue(a) ? 0 : a.wait_time;
-      const waitB = isOpenWithoutQueue(b) ? 0 : b.wait_time;
-      if (sortBy === 'shortest') return waitA - waitB;
-      if (sortBy === 'longest') return waitB - waitA;
-      return 0;
+      const tierA = getSortTier(a, maintenanceToday);
+      const tierB = getSortTier(b, maintenanceToday);
+      if (tierA !== tierB) return tierA - tierB;
+
+      if (tierA === 0 && tierB === 0) {
+        const waitA = a.wait_time || 0;
+        const waitB = b.wait_time || 0;
+        if (sortBy === 'shortest') return waitA - waitB;
+        return waitB - waitA;
+      }
+
+      return a.name.localeCompare(b.name, 'nl');
     });
-  }, [filteredLands, sortBy]);
+  }, [filteredLands, sortBy, maintenanceToday]);
 
   // Helper om het juiste strakke vierkante tijd- of statusblok te bouwen (allemaal exact w-20 h-14)
   const renderStatusBlock = (ride: Ride) => {
@@ -296,7 +420,7 @@ export default function Home() {
       );
     }
 
-    if (rawStatus.includes('refurbishment') || rawStatus.includes('maintenance') || rawStatus.includes('onderhoud')) {
+    if (isInMaintenanceToday(ride, maintenanceToday)) {
       return (
         <div className="w-20 h-14 rounded-lg bg-[#EDF2F7] border border-[#C3D2E3] flex flex-col items-center justify-center shrink-0">
           <span className="w-2 h-2 rounded-xs bg-[#4C729B] mb-1"></span>
@@ -529,100 +653,165 @@ export default function Home() {
                   </div>
                 </div>
 
-                {/* ZOEK- EN FILTERBALK */}
-                <div className="bg-white p-4 rounded-xl border border-stone-200/90 shadow-xs mb-6 flex flex-col md:flex-row gap-3 items-stretch md:items-center justify-between">
-                  {/* Zoekveld */}
-                  <div className="relative flex-1">
-                    <input
-                      type="text"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Zoek een attractie (bijv. Baron, Symbolica)..."
-                      className="w-full pl-3.5 pr-8 py-2 rounded-lg border border-stone-300 bg-stone-50 text-sm text-stone-900 placeholder:text-stone-400 focus:outline-none focus:border-emerald-800 focus:bg-white transition"
-                    />
-                    {searchQuery && (
-                      <button
-                        onClick={() => setSearchQuery('')}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-700 text-xs font-bold cursor-pointer"
-                        aria-label="Wis zoekopdracht"
+                {/* ZOEK- EN FILTERBALK + RIJK-CHIPS */}
+                <div className="bg-white p-4 rounded-xl border border-stone-200/90 shadow-xs mb-6 space-y-3.5">
+                  <div className="flex flex-col md:flex-row gap-3 items-stretch md:items-center justify-between">
+                    {/* Zoekveld */}
+                    <div className="relative flex-1">
+                      <input
+                        type="text"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder="Zoek een attractie (bijv. Baron, Symbolica)..."
+                        className="w-full pl-3.5 pr-8 py-2 rounded-lg border border-stone-300 bg-stone-50 text-sm text-stone-900 placeholder:text-stone-400 focus:outline-none focus:border-emerald-800 focus:bg-white transition"
+                      />
+                      {searchQuery && (
+                        <button
+                          onClick={() => setSearchQuery('')}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-700 text-xs font-bold cursor-pointer"
+                          aria-label="Wis zoekopdracht"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Sortering & Open-filter */}
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <select
+                        value={sortBy}
+                        onChange={(e) => setSortBy(e.target.value as 'longest' | 'shortest' | 'land')}
+                        className="px-3 py-2 rounded-lg border border-stone-300 bg-stone-50 text-sm font-medium text-stone-800 focus:outline-none focus:border-emerald-800 cursor-pointer"
                       >
-                        ✕
+                        <option value="longest">Langste wachttijd eerst</option>
+                        <option value="shortest">Kortste wachttijd eerst</option>
+                        <option value="land">Groepeer op rijk</option>
+                      </select>
+
+                      <button
+                        onClick={() => setOnlyOpen(!onlyOpen)}
+                        className={`px-3.5 py-2 rounded-lg text-sm font-semibold border transition cursor-pointer ${
+                          onlyOpen
+                            ? 'bg-emerald-950 text-amber-400 border-emerald-950'
+                            : 'bg-stone-50 text-stone-700 border-stone-300 hover:border-stone-400'
+                        }`}
+                      >
+                        {onlyOpen ? '✓ Alleen open' : 'Alleen open'}
                       </button>
-                    )}
+                    </div>
                   </div>
 
-                  {/* Sortering & Open-filter */}
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <select
-                      value={sortBy}
-                      onChange={(e) => setSortBy(e.target.value as 'land' | 'shortest' | 'longest')}
-                      className="px-3 py-2 rounded-lg border border-stone-300 bg-stone-50 text-sm font-medium text-stone-800 focus:outline-none focus:border-emerald-800 cursor-pointer"
-                    >
-                      <option value="land">Groepeer op rijk</option>
-                      <option value="shortest">Kortste wachttijd eerst</option>
-                      <option value="longest">Langste wachttijd eerst</option>
-                    </select>
-
+                  {/* Rijk-chips: vloeiend swipen op mobiel, netjes naast elkaar op desktop */}
+                  <div className="flex items-center gap-2 overflow-x-auto sm:overflow-visible sm:flex-wrap touch-pan-x pb-1 sm:pb-0 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                     <button
-                      onClick={() => setOnlyOpen(!onlyOpen)}
-                      className={`px-3.5 py-2 rounded-lg text-sm font-semibold border transition cursor-pointer ${
-                        onlyOpen
-                          ? 'bg-emerald-950 text-amber-400 border-emerald-950'
-                          : 'bg-stone-50 text-stone-700 border-stone-300 hover:border-stone-400'
+                      onClick={() => setSelectedLandId('all')}
+                      className={`shrink-0 whitespace-nowrap px-3.5 py-1.5 rounded-full text-xs sm:text-sm font-semibold border transition cursor-pointer flex items-center gap-1.5 ${
+                        selectedLandId === 'all'
+                          ? 'bg-emerald-950 text-amber-400 border-emerald-950 shadow-2xs'
+                          : 'bg-[#F6F4EF] text-stone-700 border-stone-200 hover:border-emerald-800/40'
                       }`}
                     >
-                      {onlyOpen ? '✓ Alleen open' : 'Alleen open'}
+                      <span>Alle rijken</span>
+                      <span
+                        className={`text-[11px] px-1.5 py-0.2 rounded-full ${
+                          selectedLandId === 'all'
+                            ? 'bg-emerald-900 text-amber-300'
+                            : 'bg-white text-stone-500'
+                        }`}
+                      >
+                        {landChips.totalMatching}
+                      </span>
                     </button>
+
+                    {landChips.items.map((chip) => {
+                      const isActive = selectedLandId === chip.id;
+                      return (
+                        <button
+                          key={chip.id}
+                          onClick={() => setSelectedLandId(isActive ? 'all' : chip.id)}
+                          className={`shrink-0 whitespace-nowrap px-3.5 py-1.5 rounded-full text-xs sm:text-sm font-semibold border transition cursor-pointer flex items-center gap-1.5 ${
+                            isActive
+                              ? 'bg-emerald-950 text-amber-400 border-emerald-950 shadow-2xs'
+                              : chip.count === 0
+                              ? 'bg-[#FAF8F5] text-stone-400 border-stone-200/70'
+                              : 'bg-[#F6F4EF] text-stone-700 border-stone-200 hover:border-emerald-800/40'
+                          }`}
+                        >
+                          <span>{chip.name}</span>
+                          <span
+                            className={`text-[11px] px-1.5 py-0.2 rounded-full ${
+                              isActive
+                                ? 'bg-emerald-900 text-amber-300'
+                                : 'bg-white text-stone-500'
+                            }`}
+                          >
+                            {chip.count}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
-                {/* ATTRACTIELIJST: OFWEL PER RIJK, OFWEL GESORTEERD OP TIJD */}
+                {/* ATTRACTIELIJST */}
                 {filteredLands.length === 0 ? (
                   <div className="bg-white rounded-xl p-10 text-center border border-stone-200/80 text-stone-500">
                     Geen attracties gevonden met deze filters.
                   </div>
                 ) : sortBy === 'land' ? (
                   <div className="space-y-8">
-                    {filteredLands.map((land) => (
-                      <section key={land.id}>
-                        <div className="flex items-center gap-3 mb-3">
-                          <h3
-                            style={{ fontFamily: 'var(--font-cinzel), serif' }}
-                            className="text-xl font-bold text-emerald-950"
-                          >
-                            {land.name}
-                          </h3>
-                          <span className="text-xs font-medium text-stone-400">
-                            {land.rides.length} attracties
-                          </span>
-                        </div>
+                    {filteredLands.map((land) => {
+                      const orderedLandRides = [...land.rides].sort((a, b) => {
+                        const tierA = getSortTier(a, maintenanceToday);
+                        const tierB = getSortTier(b, maintenanceToday);
+                        if (tierA !== tierB) return tierA - tierB;
+                        if (tierA === 0 && tierB === 0) {
+                          return (b.wait_time || 0) - (a.wait_time || 0);
+                        }
+                        return a.name.localeCompare(b.name, 'nl');
+                      });
 
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                          {land.rides.map((ride) => (
-                            <div
-                              key={ride.id}
-                              className={`flex justify-between items-center gap-4 p-3.5 rounded-xl border transition ${
-                                ride.is_open
-                                  ? 'bg-white border-stone-200/90 shadow-2xs hover:border-emerald-800/40'
-                                  : 'bg-[#FAF8F5] border-stone-200/60'
-                              }`}
+                      return (
+                        <section key={land.id}>
+                          <div className="flex items-center gap-3 mb-3">
+                            <h3
+                              style={{ fontFamily: 'var(--font-cinzel), serif' }}
+                              className="text-xl font-bold text-emerald-950"
                             >
-                              <div className="min-w-0">
-                                <p
-                                  className={`font-semibold truncate ${
-                                    ride.is_open ? 'text-stone-900' : 'text-stone-600'
-                                  }`}
-                                >
-                                  {ride.name}
-                                </p>
-                              </div>
+                              {land.name}
+                            </h3>
+                            <span className="text-xs font-medium text-stone-400">
+                              {orderedLandRides.length} attracties
+                            </span>
+                          </div>
 
-                              {renderStatusBlock(ride)}
-                            </div>
-                          ))}
-                        </div>
-                      </section>
-                    ))}
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            {orderedLandRides.map((ride) => (
+                              <div
+                                key={ride.id}
+                                className={`flex justify-between items-center gap-4 p-3.5 rounded-xl border transition ${
+                                  ride.is_open
+                                    ? 'bg-white border-stone-200/90 shadow-2xs hover:border-emerald-800/40'
+                                    : 'bg-[#FAF8F5] border-stone-200/60'
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <p
+                                    className={`font-semibold truncate ${
+                                      ride.is_open ? 'text-stone-900' : 'text-stone-600'
+                                    }`}
+                                  >
+                                    {ride.name}
+                                  </p>
+                                </div>
+
+                                {renderStatusBlock(ride)}
+                              </div>
+                            ))}
+                          </div>
+                        </section>
+                      );
+                    })}
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -643,7 +832,9 @@ export default function Home() {
                           >
                             {ride.name}
                           </p>
-                          <p className="text-xs text-stone-400 mt-0.5">{ride.landName}</p>
+                          {selectedLandId === 'all' && (
+                            <p className="text-xs text-stone-400 mt-0.5">{ride.landName}</p>
+                          )}
                         </div>
 
                         {renderStatusBlock(ride)}
